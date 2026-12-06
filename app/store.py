@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -23,6 +24,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .engine import ReportSet
+from .handover import (
+    HandoverSpec,
+    evaluate_handover_basis,
+    spec_from_canonical,
+    spec_to_canonical,
+)
 from .models import CorrectionIn, InstanceIn, VersionIn
 from .normalization import epoch_seconds, iso_z, normalize_name
 
@@ -30,11 +37,13 @@ SCHEMA_VERSION = 1
 
 
 class StoreError(Exception):
-    def __init__(self, code: str, message: str, status_code: int = 400):
+    def __init__(self, code: str, message: str, status_code: int = 400,
+                 details: Optional[dict[str, Any]] = None):
         super().__init__(message)
         self.code = code
         self.message = message
         self.status_code = status_code
+        self.details = details
 
 
 def canonical_instance(inst: InstanceIn) -> dict[str, Any]:
@@ -108,6 +117,8 @@ class Store:
         self.captures: dict[str, dict[str, Any]] = {}  # resolver_id -> {name, observations:[...]}
         self.reports: dict[str, dict[str, Any]] = {}
         self.snapshots: dict[str, ReportSet] = {}
+        # 交接核准：approval_id -> 登记记录（含判定基准的完整清单/历史快照）
+        self.handovers: dict[str, dict[str, Any]] = {}
         if self.state_file and self.state_file.exists():
             self._load()
 
@@ -125,6 +136,8 @@ class Store:
             "captures": self.captures,
             # 报告含完整结果，持久化以便重启后 GET；快照可由记录重建，不持久化
             "reports": self.reports,
+            # 交接核准记录：含判定基准快照（完整清单/历史），重启后按号查询可复现
+            "handovers": self.handovers,
         }
         tmp = self.state_file.with_suffix(".json.tmp")
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -143,6 +156,7 @@ class Store:
         self.audit = payload.get("audit", [])
         self.captures = payload.get("captures", {})
         self.reports = payload.get("reports", {})
+        self.handovers = payload.get("handovers", {})
 
     # ------------------------------------------------------------------ audit
     def _log(self, action: str, instance_id: Optional[str], ok: bool, message: str,
@@ -365,6 +379,161 @@ class Store:
         with self._lock:
             self.reports[report["investigation_id"]] = report
             self._persist_locked()
+
+    # ------------------------------------------------------------------ handovers
+    def register_handover(self, spec: HandoverSpec, *, title: Optional[str] = None,
+                          note: Optional[str] = None) -> dict[str, Any]:
+        """用**当前完整清单与历史**判定交接；全通过才发核准号，否则不发号。
+
+        整个判定在存储锁内完成，登记前若有清单 / 历史新提交，一律以提交后
+        的最新资料判定。判定基准（完整清单与历史快照）随核准记录持久化。
+        """
+        with self._lock:
+            rs = self.current_report_set()
+            instances = copy.deepcopy(rs.instances)
+            records = copy.deepcopy(rs.records)
+            evaluation = evaluate_handover_basis(spec, instances, records, report_set_id=rs.id)
+            if not evaluation["valid"]:
+                err = StoreError(
+                    "HANDOVER_GAP",
+                    f"交接核准未通过，不发放核准号：{evaluation['message']}",
+                    422,
+                    details={
+                        "first_gap": evaluation["first_gap"],
+                        "gaps": evaluation["gaps"],
+                        "evaluation": evaluation,
+                    },
+                )
+                self._reject("handover.register", None, err)
+                raise err
+
+            canonical_spec = spec_to_canonical(spec, note=note)
+            digest = hashlib.sha256(json.dumps(
+                {"spec": canonical_spec, "report_set_id": rs.id},
+                ensure_ascii=False, sort_keys=True,
+            ).encode("utf-8")).hexdigest()[:16]
+            approval_id = f"ho-{digest}"
+            record = {
+                "approval_id": approval_id,
+                "issued_at": iso_z(),
+                "title": title,
+                "note": note,
+                "spec": canonical_spec,
+                "registration": {
+                    "report_set_id": rs.id,
+                    "evaluated_at": iso_z(),
+                    "valid": True,
+                    "instance_count": len(instances),
+                    "history_version_count": len(records),
+                    "basis": evaluation["basis"],
+                },
+                "snapshot": {"instances": instances, "records": records},
+            }
+            self.handovers[approval_id] = record
+            self._log("handover.register", None, True,
+                      f"发放交接核准号 {approval_id}（{spec.zone}，基准 {rs.id}）")
+            self._persist_locked()
+            return record
+
+    def evaluate_handover_now(self, approval_id: str) -> Optional[dict[str, Any]]:
+        """按核准号查询：用**当前完整清单与历史**重新评估。
+
+        返回当时登记的规格 / 判定基准，以及当前状态；若出现断档则返回
+        ``valid=false`` 与最早断档位置；补齐后再次查询会自动恢复有效。
+        """
+        with self._lock:
+            record = self.handovers.get(approval_id)
+            if record is None:
+                return None
+            spec = spec_from_canonical(record["spec"])
+            # 按号查询用**当前完整的清单与历史**重新评估：登记时快照仅作审计留档
+            # （record["snapshot"]）。这样更正 / 删改历史后查询会报失效，
+            # 后来补齐 / 更正回覆盖后再次查询即恢复有效（“后来补齐则恢复有效”）。
+            rs = self.current_report_set()
+            current_instances = copy.deepcopy(rs.instances)
+            current_records = copy.deepcopy(rs.records)
+            current = evaluate_handover_basis(
+                spec, current_instances, current_records,
+                report_set_id=rs.id,
+            )
+            registration = record.get("registration") or {}
+            changed = (
+                current["basis"]["instance_count"] != registration.get("instance_count")
+                or current["basis"]["history_version_count"] != registration.get("history_version_count")
+            )
+            return {
+                "approval_id": approval_id,
+                "issued_at": record["issued_at"],
+                "title": record.get("title"),
+                "note": record.get("note"),
+                "spec": record["spec"],
+                **current,
+                "registration": {
+                    "report_set_id": registration.get("report_set_id"),
+                    "evaluated_at": registration.get("evaluated_at"),
+                    "valid": registration.get("valid"),
+                    "instance_count": registration.get("instance_count"),
+                    "history_version_count": registration.get("history_version_count"),
+                },
+                "current_basis": current["basis"],
+                "queried_with": "current_inventory_and_history",
+                "audit_snapshot": {
+                    "report_set_id": registration.get("report_set_id"),
+                    "instance_count": len(record.get("snapshot", {}).get("instances") or {}),
+                    "history_version_count": len(record.get("snapshot", {}).get("records") or []),
+                },
+                "changed_since_registration": changed,
+            }
+
+    def issue_handover_response(self, approval_id: str) -> dict[str, Any]:
+        """登记时的响应：反映当时那次判定（通过）与判定基准。"""
+        with self._lock:
+            record = self.handovers[approval_id]
+            spec = spec_from_canonical(record["spec"])
+            rs = self.current_report_set()
+            evaluation = evaluate_handover_basis(
+                spec, copy.deepcopy(rs.instances), copy.deepcopy(rs.records),
+                report_set_id=rs.id,
+            )
+            registration = record.get("registration") or {}
+            return {
+                "approval_id": approval_id,
+                "issued_at": record["issued_at"],
+                "title": record.get("title"),
+                "note": record.get("note"),
+                "spec": record["spec"],
+                **evaluation,
+                "registration": {
+                    "report_set_id": registration.get("report_set_id"),
+                    "evaluated_at": registration.get("evaluated_at"),
+                    "valid": registration.get("valid"),
+                    "instance_count": registration.get("instance_count"),
+                    "history_version_count": registration.get("history_version_count"),
+                },
+            }
+
+    def get_handover_record(self, approval_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            return self.handovers.get(approval_id)
+
+    def list_handovers(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            records = sorted(self.handovers.values(), key=lambda r: r["issued_at"], reverse=True)[:limit]
+            out = []
+            for rec in records:
+                spec = rec["spec"]
+                out.append({
+                    "approval_id": rec["approval_id"],
+                    "issued_at": rec["issued_at"],
+                    "title": rec.get("title"),
+                    "zone": spec["zone"],
+                    "names": spec["names"],
+                    "switch_at": spec["switch_at"],
+                    "old_delegation_ttl": spec["old_delegation_ttl"],
+                    "expiry_at": spec["expiry_at"],
+                    "report_set_id": (rec.get("registration") or {}).get("report_set_id"),
+                })
+            return out
 
     def get_report(self, investigation_id: str) -> Optional[dict[str, Any]]:
         with self._lock:

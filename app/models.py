@@ -210,6 +210,92 @@ class AnalysisOptionsIn(BaseModel):
     include_near_misses: bool = Field(default=True, description="无候选时是否返回最接近的历史版本及其不符项。")
 
 
+class HandoverRequestIn(BaseModel):
+    """一次父区委派交接的核准申请。
+
+    提交后服务会**立即用当前完整清单与历史快照**判定能否发核准号；
+    登记前的清单 / 历史若有新提交，判定使用最新资料。判定不通过时
+    返回断档明细且**不发号**。核准号发出后，按号查询会使用“当时那次
+    判定所用的完整清单与历史快照”重新评估，历史或清单后来补齐则恢复有效。
+    """
+
+    model_config = ConfigDict(json_schema_extra={"example": {
+        "zone": "example.test",
+        "names": ["www.example.test", "api.example.test"],
+        "old_group": ["auth-old-01", "auth-old-02"],
+        "new_group": ["auth-new-01", "auth-new-02"],
+        "switch_at": "2026-12-06T02:00:00Z",
+        "old_delegation_ttl": 3600,
+        "shutdown_at": {
+            "auth-old-01": "2026-12-06T03:00:00Z",
+            "auth-old-02": None,
+            "auth-new-02": "2026-12-06T02:30:00Z",
+        },
+        "title": "example.test 委派切换",
+        "note": "旧委派 TTL 3600s，旧组须覆盖到 03:00:00Z（不含），到期当秒只查新组",
+    }})
+
+    zone: str = Field(min_length=1, description="发生委派切换的区域名（zone）。")
+    names: list[str] = Field(
+        min_length=1,
+        description="区内**必须能解析**的 A 记录名清单（逐个检查其 A 版本覆盖）。",
+        examples=[["www.example.test", "api.example.test"]],
+    )
+    old_group: list[str] = Field(
+        min_length=1, description="切换前的旧权威组（实例 ID 列表）。",
+        examples=[["auth-old-01", "auth-old-02"]],
+    )
+    new_group: list[str] = Field(
+        min_length=1, description="切换后的新权威组（实例 ID 列表）。",
+        examples=[["auth-new-01", "auth-new-02"]],
+    )
+    switch_at: datetime = Field(description="委派切换时刻（ISO 8601，按 UTC 整秒）。")
+    old_delegation_ttl: int = Field(
+        ge=0, le=MAX_TTL,
+        description="旧委派记录的 TTL（秒）。旧组只需覆盖到 切换时刻+TTL（不含），到期当秒只查新组。",
+    )
+    shutdown_at: dict[str, Optional[datetime]] = Field(
+        default_factory=dict,
+        description=(
+            "各实例拟停机时刻（键为实例 ID，值可留空/null 表示不停机）。"
+            "未列出的实例视为不停机。停机时刻按半开处理：停机当秒即视为不可用。"
+        ),
+    )
+    title: Optional[str] = Field(default=None, description="申请标题（备查）。")
+    note: Optional[str] = Field(default=None, description="备注（备查）。")
+
+    @field_validator("zone", "names")
+    @classmethod
+    def _norm_name_fields(cls, v):
+        if isinstance(v, list):
+            return [normalize_name(n) for n in v]
+        return normalize_name(v)
+
+    @model_validator(mode="after")
+    def _dedupe_names(self) -> "HandoverRequestIn":
+        from .normalization import covers_zone
+
+        seen: set[str] = set()
+        deduped: list[str] = []
+        for n in self.names:
+            if n not in seen:
+                seen.add(n)
+                deduped.append(n)
+        self.names = deduped
+
+        outside = [n for n in self.names if not covers_zone(n, self.zone)]
+        if outside:
+            raise ValueError(f"以下 A 记录名不属于 zone {self.zone}：{outside}")
+
+        declared = set(self.old_group) | set(self.new_group)
+        unknown = sorted(set(self.shutdown_at) - declared)
+        if unknown:
+            raise ValueError(
+                f"停机时刻中的实例不在 old_group / new_group 中：{unknown}"
+            )
+        return self
+
+
 class IncidentHintIn(BaseModel):
     """事件背景（可选）：用于把“错地址”与归因结果直接关联。"""
 

@@ -165,3 +165,66 @@ def headline_inline_payload() -> dict:
                      if o.observation_id in keep_ids],
         "incident": seed.incident,
     }
+
+
+# ---------------------------------------------------------------------------
+# 父区交接核准演示场景
+# ---------------------------------------------------------------------------
+
+HANDOVER_ZONE = "example.test"
+HANDOVER_NAMES = ["www.example.test", "api.example.test"]
+HANDOVER_SWITCH = T(6, 0, 0)
+HANDOVER_TTL = 3600          # 旧委派缓存 06:00:00Z → 07:00:00Z
+HANDOVER_EXPIRY = T(7, 0, 0)
+
+
+def build_handover_demo() -> dict:
+    """交接核准演示材料：4 台负责该区的实例 + 每名字每实例一个长期 A 版本。
+
+    其中 ``auth-old-outsider`` 虽然写进旧组，但清单里只负责 ``other.test``，
+    用于演示“只计清单中负责该区的实例”（它会被忽略且不影响判定）。
+    ``auth-new-02`` 故意先不报 ``api.example.test`` 的 A 版本，用于演示
+    “新组某名字缺版本 → 断档 → 补齐后恢复有效”。
+    """
+    def inst(iid: str, name: str, zones: list[str]) -> InstanceIn:
+        return InstanceIn(instance_id=iid, name=name, zones=zones,
+                          role="authoritative", endpoints=[f"10.60.0.{len(iid)}:53"])
+
+    instances = [
+        inst("auth-old-01", "旧组-01", [HANDOVER_ZONE]),
+        inst("auth-old-02", "旧组-02", [HANDOVER_ZONE]),
+        inst("auth-new-01", "新组-01", [HANDOVER_ZONE]),
+        inst("auth-new-02", "新组-02", [HANDOVER_ZONE]),
+        inst("auth-old-outsider", "旧组-清单外区域", ["other.test"]),
+    ]
+
+    versions: list[VersionIn] = []
+    # 4 台区内实例对两个名字都有长期有效 A 版本 → 默认请求可发核准号；
+    # 之后演示“更正使覆盖失效 / 再补齐恢复有效”。
+    for iid in ("auth-old-01", "auth-old-02", "auth-new-01", "auth-new-02"):
+        for idx, qname in enumerate(HANDOVER_NAMES):
+            versions.append(VersionIn(
+                instance_id=iid, version_id=f"{iid}-v{idx + 1}",
+                qname=qname, qtype="A",
+                value=f"198.18.{('old','new').index(iid.split('-')[1]) * 3 + int(iid[-1])}.{idx + 1}",
+                ttl=300, valid_from=T(0, 0), valid_to=D(8),
+                note="交接演示：长窗口版本",
+            ))
+
+    request = {
+        "title": "example.test 父区委派切换（演示）",
+        "zone": HANDOVER_ZONE,
+        "names": list(HANDOVER_NAMES),
+        "old_group": ["auth-old-01", "auth-old-02", "auth-old-outsider"],
+        "new_group": ["auth-new-01", "auth-new-02"],
+        "switch_at": "2026-12-06T06:00:00Z",
+        "old_delegation_ttl": HANDOVER_TTL,
+        "shutdown_at": {
+            "auth-old-01": "2026-12-06T07:30:00Z",
+            "auth-old-02": None,
+            "auth-new-02": "2026-12-06T07:30:00Z",
+        },
+        "note": "旧委派 TTL 3600s：旧组需覆盖到 06:59:59Z；07:00:00Z 当秒只查新组。",
+    }
+    return {"instances": instances, "versions": versions, "request": request}
+

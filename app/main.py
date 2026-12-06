@@ -22,15 +22,19 @@ from fastapi.openapi.utils import get_openapi
 
 from . import __version__
 from .engine import analyze_batch
+from .handover import HandoverSpec
 from .models import (
     CapturesBatchIn,
     CorrectionIn,
+    HandoverRequestIn,
     HistoryBatchIn,
     InstanceUpsertIn,
     InvestigateRequest,
     InventoryReplaceIn,
+    VersionIn,
 )
-from .seed import build_seed, headline_inline_payload
+from .normalization import epoch_seconds
+from .seed import D, T, build_handover_demo, build_seed, headline_inline_payload
 from .store import Store, StoreError
 
 STATE_FILE = os.environ.get("DNS_TRACE_STATE_FILE") or None
@@ -89,15 +93,18 @@ def create_app(store: Optional[Store] = None, seed_on_start: Optional[bool] = No
         {"name": "2. 历史答复版本", "description": "各实例各版 DNS 答复的生效时段与原始 TTL；补报、更正与审计。"},
         {"name": "3. 递归解析器抓包", "description": "批量上报 / 批查同一递归解析器的抓包摘要。"},
         {"name": "4. 整批溯源", "description": "核心分析：输出每段答复的实例 / 版本 / 取回时刻候选与诊断。"},
-        {"name": "5. 演示与重置", "description": "内置确定性演示场景。"},
+        {"name": "5. 父区交接核准", "description": "委派切换交接窗口的覆盖核准：发核准号、按号复核（补齐后恢复有效）。"},
+        {"name": "6. 演示与重置", "description": "内置确定性演示场景。"},
     ]
     app.openapi_tags = tags  # type: ignore[attr-defined]
 
     # ----------------------------------------------------------------- error handlers
     @app.exception_handler(StoreError)
     async def _store_error_handler(_: Request, exc: StoreError) -> JSONResponse:
-        return JSONResponse(status_code=exc.status_code,
-                            content={"error": {"code": exc.code, "message": exc.message}})
+        body: dict[str, Any] = {"error": {"code": exc.code, "message": exc.message}}
+        if exc.details:
+            body["error"]["details"] = exc.details
+        return JSONResponse(status_code=exc.status_code, content=body)
 
     @app.exception_handler(RequestValidationError)
     async def _validation_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
@@ -307,8 +314,41 @@ text-decoration:none;margin:8px 8px 8px 0} code{background:#f3f4f6;padding:2px 6
             raise StoreError("INVESTIGATION_NOT_FOUND", f"报告 {investigation_id!r} 不存在", 404)
         return report
 
-    # ----------------------------------------------------------------- 5. demo
-    @app.post("/api/v1/demo/load-seed", tags=["5. 演示与重置"],
+    # ----------------------------------------------------------------- 5. handover
+    @app.post("/api/v1/handover/approvals", tags=["5. 父区交接核准"],
+              summary="申请父区委派交接核准（全通过才发核准号）")
+    def create_handover_approval(body: HandoverRequestIn) -> dict[str, Any]:
+        spec = HandoverSpec(
+            zone=body.zone,
+            names=list(body.names),
+            old_group=list(body.old_group),
+            new_group=list(body.new_group),
+            switch_epoch=epoch_seconds(body.switch_at),
+            old_ttl=int(body.old_delegation_ttl),
+            shutdown_epochs={
+                iid: (epoch_seconds(at) if at is not None else None)
+                for iid, at in body.shutdown_at.items()
+            },
+        )
+        record = store.register_handover(spec, title=body.title, note=body.note)
+        return store.issue_handover_response(record["approval_id"])
+
+    @app.get("/api/v1/handover/approvals", tags=["5. 父区交接核准"],
+             summary="列出已发放的交接核准号")
+    def list_handover_approvals(limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
+        rows = store.list_handovers(limit)
+        return {"count": len(rows), "approvals": rows}
+
+    @app.get("/api/v1/handover/approvals/{approval_id}", tags=["5. 父区交接核准"],
+             summary="按核准号查询（用当前完整清单与历史复核；断档报失效，补齐恢复有效）")
+    def get_handover_approval(approval_id: str) -> dict[str, Any]:
+        result = store.evaluate_handover_now(approval_id)
+        if result is None:
+            raise StoreError("HANDOVER_NOT_FOUND", f"核准号 {approval_id!r} 不存在", 404)
+        return result
+
+    # ----------------------------------------------------------------- 6. demo
+    @app.post("/api/v1/demo/load-seed", tags=["6. 演示与重置"],
               summary="（重新）载入内置演示场景到当前存储")
     def load_seed() -> dict[str, Any]:
         seed = build_seed()
@@ -323,12 +363,12 @@ text-decoration:none;margin:8px 8px 8px 0} code{background:#f3f4f6;padding:2px 6
             "next": "POST /api/v1/investigations ，请求体 {\"resolver_id\": \"resolver-shanghai-01\"}",
         }
 
-    @app.get("/api/v1/demo/scenario", tags=["5. 演示与重置"],
+    @app.get("/api/v1/demo/scenario", tags=["6. 演示与重置"],
              summary="获取主链路的完整内联排查请求体（可直接粘贴到 POST /investigations）")
     def demo_scenario() -> dict[str, Any]:
         return headline_inline_payload()
 
-    @app.get("/api/v1/demo/seed", tags=["5. 演示与重置"],
+    @app.get("/api/v1/demo/seed", tags=["6. 演示与重置"],
              summary="查看内置演示场景的完整定义")
     def demo_seed() -> dict[str, Any]:
         seed = build_seed()
@@ -340,6 +380,81 @@ text-decoration:none;margin:8px 8px 8px 0} code{background:#f3f4f6;padding:2px 6
                          for rid, (name, obs) in seed.captures.items()},
             "incident": seed.incident,
         }
+
+    @app.post("/api/v1/demo/handover-scenario", tags=["6. 演示与重置"],
+              summary="载入交接核准演示场景（4 台区内实例 + 1 台清单外实例）")
+    def demo_handover_scenario() -> dict[str, Any]:
+        """把交接演示所需的实例与历史**合并**进当前存储（不重置其它数据）。
+
+        ``auth-new-02`` 此时未报 ``api.example.test``，因此直接用
+        ``GET /api/v1/demo/handover-request`` 的请求体会得到“新组断档”；
+        再用 ``POST /api/v1/demo/handover-fix`` 补齐后按号查询即恢复有效。
+        """
+        bundle = build_handover_demo()
+        store.upsert_instances(bundle["instances"], mode="merge")
+        store.add_versions(bundle["versions"])
+        return {
+            "loaded": True,
+            "instances_added": [i.instance_id for i in bundle["instances"]],
+            "versions_added": len(bundle["versions"]),
+            "next": "GET /api/v1/demo/handover-request 取请求体 → POST /api/v1/handover/approvals",
+        }
+
+    @app.get("/api/v1/demo/handover-request", tags=["6. 演示与重置"],
+             summary="交接核准演示请求体（可直接粘贴到 POST /api/v1/handover/approvals）")
+    def demo_handover_request() -> dict[str, Any]:
+        return build_handover_demo()["request"]
+
+    @app.post("/api/v1/demo/handover-break", tags=["6. 演示与重置"],
+              summary="演示“更正使覆盖失效”：把新组 api 版本的生效起点改到切换之后")
+    def demo_handover_break() -> dict[str, Any]:
+        """更正一条新组 api 版本，使其在切换窗口内不再覆盖。
+
+        两个新组实例都改掉后，按号查询会从 valid 变为 invalid（断档）；
+        随后 ``POST /api/v1/demo/handover-fix`` 再更正回来即恢复有效。
+        """
+        api_name = build_handover_demo()["request"]["names"][1]
+        later = "2026-12-06T07:00:00Z"
+        results = []
+        for iid in ("auth-new-01", "auth-new-02"):
+            vid = f"{iid}-v2"
+            try:
+                body = CorrectionIn(
+                    qname=api_name, qtype="A", value=f"198.18.{iid[-1]}.2",
+                    ttl=300, valid_from=T(7, 0, 0), valid_to=D(8),
+                    note="交接演示：窗口改到切换之后",
+                    reason="演示：制造新组交接窗口断档",
+                )
+                res = store.correct_version(iid, vid, body)
+                results.append({"instance_id": iid, "version_id": vid,
+                                "revision": res["corrected"]["revision"]})
+            except StoreError as err:
+                results.append({"instance_id": iid, "version_id": vid, "error": err.code})
+        return {"broken": True, "results": results, "valid_from": later,
+                "next": "GET /api/v1/handover/approvals/{approval_id} 复核（应变为 invalid）"}
+
+    @app.post("/api/v1/demo/handover-fix", tags=["6. 演示与重置"],
+              summary="演示“补齐恢复”：把新组 api 版本更正回覆盖交接窗口")
+    def demo_handover_fix() -> dict[str, Any]:
+        """补齐后，已发放的核准号按号查询会自动恢复有效（不改核准记录）。"""
+        api_name = build_handover_demo()["request"]["names"][1]
+        results = []
+        for iid in ("auth-new-01", "auth-new-02"):
+            vid = f"{iid}-v2"
+            try:
+                body = CorrectionIn(
+                    qname=api_name, qtype="A", value=f"198.18.{iid[-1]}.2",
+                    ttl=300, valid_from=T(0, 0), valid_to=D(8),
+                    note="交接演示：补齐覆盖",
+                    reason="演示：恢复交接窗口覆盖",
+                )
+                res = store.correct_version(iid, vid, body)
+                results.append({"instance_id": iid, "version_id": vid,
+                                "revision": res["corrected"]["revision"]})
+            except StoreError as err:
+                results.append({"instance_id": iid, "version_id": vid, "error": err.code})
+        return {"fixed": True, "results": results,
+                "next": "GET /api/v1/handover/approvals/{approval_id} 复核（应恢复有效）"}
 
     # 定制 OpenAPI：补充 tags 顺序与中文标题（FastAPI 默认已足够，这里仅确保 tags 元数据生效）
     def custom_openapi() -> dict[str, Any]:

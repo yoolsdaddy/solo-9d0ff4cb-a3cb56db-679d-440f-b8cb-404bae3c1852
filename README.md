@@ -104,6 +104,7 @@ docker compose down -v
 ```bash
 # 需要 jq 与 curl
 ./scripts/demo_walkthrough.sh                 # 完整 curl+jq 流程
+./scripts/demo_handover.sh                    # 交接核准：发号 / 旧组提前停机 / 失效 / 恢复
 # 或 Python 版（需要 httpx：pip install -r requirements-dev.txt）
 python3 scripts/demo_api.py                   # 会打印跨实例/冲突/更正全过程
 ```
@@ -124,7 +125,7 @@ DNS_TRACE_SEED_DEMO=1 uvicorn app.main:app --host 127.0.0.1 --port 8000
 DNS_TRACE_STATE_FILE=./.data/state.json DNS_TRACE_SEED_DEMO=1 \
   uvicorn app.main:app --host 127.0.0.1 --port 8000
 
-pytest -q                                   # 36 个测试
+pytest -q                                   # 53 个测试
 ```
 
 > 本仓库开发环境为 Debian 12 + Python 3.11；`requirements.txt` 钉死了与
@@ -156,9 +157,16 @@ pytest -q                                   # 36 个测试
 | `GET /api/v1/resolvers` | 已上报抓包的解析器列表 |
 | `POST /api/v1/investigations` | **核心：整批溯源**（有状态 `resolver_id` 或全内联） |
 | `GET /api/v1/investigations` / `GET /api/v1/investigations/{id}` | 报告列表 / 按 ID 取回不可变报告 |
+| `POST /api/v1/handover/approvals` | **父区交接核准**：用当前完整清单与历史判定，全通过才发核准号 |
+| `GET /api/v1/handover/approvals` | 已发放核准号列表 |
+| `GET /api/v1/handover/approvals/{approval_id}` | 按核准号复核：用当前完整清单与历史重评估，断档报失效，补齐恢复有效 |
 | `POST /api/v1/demo/load-seed` | 重置并载入内置演示场景 |
 | `GET /api/v1/demo/scenario` | 主链路的完整内联请求体（可直接粘贴） |
 | `GET /api/v1/demo/seed` | 演示场景完整定义 |
+| `POST /api/v1/demo/handover-scenario` | 载入交接核准演示实例与历史（合并，不重置其它数据） |
+| `GET /api/v1/demo/handover-request` | 交接核准演示请求体（可直接粘贴） |
+| `POST /api/v1/demo/handover-break` | 演示：更正新组版本使交接窗口断档（按号查询变失效） |
+| `POST /api/v1/demo/handover-fix` | 演示：更正回覆盖，按号查询恢复有效 |
 
 ### 4.1 一次请求完成全部排查（无状态模式）
 
@@ -281,6 +289,66 @@ curl -X POST http://localhost:8000/api/v1/captures -H 'Content-Type: application
 同一 `observation_id` 重复上报幂等；同 ID 不同内容 → 409。`mode=replace`
 清空该解析器旧摘要后写入。
 
+### 4.5 父区委派交接核准
+
+场景：父区把某 zone 的委派从**旧权威组**切到**新权威组**后，已缓存旧委派
+记录的递归解析器仍可能找旧权威，直到旧委派 TTL 到期。交接核准保证这段时间
+内区内关键 A 记录名始终能解析。
+
+**判定规则**
+
+1. **只计清单中负责该区的实例**：组成员若不在清单，或清单 `zones` 不覆盖
+   该区，则不参与判定（响应 `ignored_instances` 会列出原因
+   `NOT_IN_INVENTORY` / `ZONE_NOT_IN_RESPONSIBILITY`）。
+2. **旧组窗口** `[切换时刻, 切换时刻 + 旧委派 TTL)`：每个名字在旧组必须
+   至少有一台**尚未停机**且**当时有生效 A 版本**的实例。
+3. **新组窗口** `[切换时刻, 切换时刻 + 旧委派 TTL]`：同样要求覆盖；**到期
+   当秒只查新组**（旧委派缓存此时已失效）。
+4. 停机时刻按半开处理（`停机时刻 <= t` 即不可用）；A 版本生效时段按
+   `[valid_from, valid_to)`。
+5. 任一时刻有断档 → **不发核准号**，返回 `422 HANDOVER_GAP`，并报
+   **最早**断档的时刻 `at`、域名 `qname`、组别 `group`（`old`/`new`）。
+6. 登记时在存储锁内用**当前完整清单与历史**判定；登记前若有新提交，以新
+   资料为准。
+7. 按核准号查询时，同样用**当前完整清单与历史**重新评估：当时已发出的
+   核准号若因更正 / 删除而出现断档，返回 `valid=false` 与断档位置；后来补齐
+   后再次查询即恢复 `valid=true`。登记时的判定基准（完整清单 + 历史快照）
+   随记录持久化，供审计（`audit_snapshot`），**重启后按号查询仍可用**。
+
+**请求体**
+
+```json
+{
+  "zone": "example.test",
+  "names": ["www.example.test", "api.example.test"],
+  "old_group": ["auth-old-01", "auth-old-02"],
+  "new_group": ["auth-new-01", "auth-new-02"],
+  "switch_at": "2026-12-06T06:00:00Z",
+  "old_delegation_ttl": 3600,
+  "shutdown_at": {
+    "auth-old-01": "2026-12-06T07:30:00Z",
+    "auth-old-02": null,
+    "auth-new-02": "2026-12-06T07:30:00Z"
+  }
+}
+```
+
+`shutdown_at` 可留空 / 值为 `null`（表示不停机）；未列出的实例视为不停机。
+`names` 必须属于 `zone`，`shutdown_at` 的键必须属于两个组，否则 422。
+
+**在 /docs 的最短演示（交接核准）**
+
+1. `POST /api/v1/demo/handover-scenario`（合并载入交接演示实例与历史）；
+2. `GET /api/v1/demo/handover-request` 复制请求体；
+3. `POST /api/v1/handover/approvals` → 返回 `status=valid` 与核准号 `ho-...`；
+4. `POST /api/v1/demo/handover-break`（更正使新组交接窗口断档）；
+5. `GET /api/v1/handover/approvals/{ho-...}` → `status=invalid`，
+   `first_gap` 报时刻 / 域名 / 组别；
+6. `POST /api/v1/demo/handover-fix`（补齐）；
+7. 再次 `GET /api/v1/handover/approvals/{ho-...}` → 恢复 `status=valid`。
+
+命令行等价：`scripts/demo_handover.sh`。
+
 ---
 
 ## 5. 配置与持久化
@@ -292,7 +360,8 @@ curl -X POST http://localhost:8000/api/v1/captures -H 'Content-Type: application
 | `DNS_TRACE_LOG_LEVEL` | `info` | uvicorn 日志级别 |
 
 状态文件原子写入（临时文件 + `os.replace`），保存实例清单、当前历史、
-更正审计、抓包摘要与已生成报告；重启自动恢复（已实测）。
+更正审计、抓包摘要、已生成报告与**交接核准记录（含判定基准快照）**；
+重启自动恢复（已实测）。
 
 ---
 
@@ -306,10 +375,12 @@ curl -X POST http://localhost:8000/api/v1/captures -H 'Content-Type: application
 │   ├── normalization.py   # 域名/IP 规范化、ISO 时间与整秒 TTL 算术
 │   ├── engine.py          # 缓存代聚类、候选匹配、冲突/漏报/错配诊断、链路与结论
 │   ├── store.py           # 线程安全存储、JSON 持久化、更正审计、报告集合快照
-│   └── seed.py            # 确定性演示场景
-├── tests/                 # 36 个 pytest（引擎场景 + HTTP 工作流 + 持久化）
+│   ├── handover.py        # 交接核准评估（覆盖窗口、断档定位、规格持久化）
+│   └── seed.py            # 确定性演示场景（含交接核准演示材料）
+├── tests/                 # 53 个 pytest（引擎场景 + HTTP 工作流 + 持久化 + 交接核准）
 ├── scripts/
 │   ├── demo_api.py        # httpx 端到端演示（跨实例/冲突/更正）
+│   ├── demo_handover.sh   # 交接核准 curl+jq 演示（发号/失效/恢复）
 │   └── demo_walkthrough.sh# curl+jq 演示
 ├── Dockerfile             # python:3.11-slim + 非 root 用户 + healthcheck
 ├── docker-compose.yml     # 单服务 + 命名卷 + 健康检查 + 自动种子
